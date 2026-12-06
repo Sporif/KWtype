@@ -24,6 +24,8 @@ public:
     void keyPress(quint32 linuxKey);
     void keyRelease(quint32 linuxKey);
     void sendKey(quint32 linuxKey);
+    bool typeCode(quint32 level, quint32 linuxKey);
+    void switchLayout(uint32_t targetLayout, uint32_t &currentLayout);
     int handleText(const QStringList& text);
 
     bool noFlush = false;

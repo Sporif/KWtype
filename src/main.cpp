@@ -150,6 +150,66 @@ static bool isCapsLockActive()
     return false;
 }
 
+void KWtype::switchLayout(uint32_t targetLayout, uint32_t &currentLayout)
+{
+    if (currentLayout == targetLayout)
+        return;
+    // Wayland roundtrip: ensure the compositor has processed all
+    // pending FakeInput key events before switching the layout.
+    // FakeInput travels via the Wayland socket while setLayout
+    // uses DBus — without this sync the compositor may apply
+    // the layout change before the previous key event.
+    wl_display_roundtrip_queue(m_connectionThreadObject->display(),
+                               *m_eventQueue);
+    kwinSetLayout(targetLayout);
+    // Wait until KWin confirms the layout change
+    bool switched = false;
+    for (int i = 0; i < 50; i++) {
+        sleep(5);
+        if (kwinGetLayout() == targetLayout) {
+            switched = true;
+            break;
+        }
+    }
+    if (!switched) {
+        std::cerr << "Warning: KWin did not confirm layout switch to "
+                  << targetLayout << " within timeout; "
+                  "subsequent characters may be typed incorrectly\n";
+    }
+    sleep(20);
+    currentLayout = targetLayout;
+}
+
+bool KWtype::typeCode(quint32 level, quint32 linuxKey)
+{
+    switch (level) {
+    case 0:
+        sendKey(linuxKey);
+        break;
+    case 1:
+        keyPress(KEY_LEFTSHIFT);
+        sendKey(linuxKey);
+        keyRelease(KEY_LEFTSHIFT);
+        break;
+    case 2:
+        keyPress(KEY_RIGHTALT);
+        sendKey(linuxKey);
+        keyRelease(KEY_RIGHTALT);
+        break;
+    case 3:
+        keyPress(KEY_LEFTSHIFT);
+        keyPress(KEY_RIGHTALT);
+        sendKey(linuxKey);
+        keyRelease(KEY_LEFTSHIFT);
+        keyRelease(KEY_RIGHTALT);
+        break;
+    default:
+        std::cerr << "Unsupported key level: " << (level + 1) << ", key code: " << linuxKey << "\n";
+        return false;
+    }
+    return true;
+}
+
 int KWtype::handleText(const QStringList& text)
 {
     auto ret = 0;
@@ -186,8 +246,25 @@ int KWtype::handleText(const QStringList& text)
             }
 
             auto keycode = xkb->keycodeFromKeysym(keysym, currentLayout);
-            if (!keycode) {
-                // Type using CTRL+SHIFT+U <UNICODE HEX>
+            if (keycode) {
+                switchLayout(keycode->layout, currentLayout);
+                if (!typeCode(keycode->level, keycode->code))
+                    ret = 2;
+            } else if (auto capsCode = xkb->capsLockCodeFromKeysym(keysym, currentLayout)) {
+                // Not on the keymap, but its key with Caps Lock on gives it (È from è)
+                switchLayout(capsCode->layout, currentLayout);
+                sendKey(KEY_CAPSLOCK);
+                if (!typeCode(capsCode->level, capsCode->code))
+                    ret = 2;
+                sendKey(KEY_CAPSLOCK);
+            } else if (auto deadSequence = xkb->deadKeySequenceFromChar(ch, currentLayout)) {
+                // Compose it the way a user would: dead key, then base key (ê = ^ + e)
+                switchLayout(deadSequence->first.layout, currentLayout);
+                if (!typeCode(deadSequence->first.level, deadSequence->first.code) || !typeCode(deadSequence->second.level, deadSequence->second.code))
+                    ret = 2;
+            } else {
+                // Last resort: CTRL+SHIFT+U <UNICODE HEX>. Only works in clients
+                // that implement it; terminals read CTRL+U as "kill line".
                 keyPress(KEY_LEFTCTRL);
                 keyPress(KEY_LEFTSHIFT);
                 sendKey(KEY_U);
@@ -203,61 +280,6 @@ int KWtype::handleText(const QStringList& text)
                 continue;
             }
 
-            // Switch layout via KWin DBus if needed
-            uint32_t targetLayout = keycode->layout;
-            if (currentLayout != targetLayout) {
-                // Wayland roundtrip: ensure the compositor has processed all
-                // pending FakeInput key events before switching the layout.
-                // FakeInput travels via the Wayland socket while setLayout
-                // uses DBus — without this sync the compositor may apply
-                // the layout change before the previous key event.
-                wl_display_roundtrip_queue(m_connectionThreadObject->display(),
-                                           *m_eventQueue);
-                kwinSetLayout(targetLayout);
-                // Wait until KWin confirms the layout change
-                bool switched = false;
-                for (int i = 0; i < 50; i++) {
-                    sleep(5);
-                    if (kwinGetLayout() == targetLayout) {
-                        switched = true;
-                        break;
-                    }
-                }
-                if (!switched) {
-                    std::cerr << "Warning: KWin did not confirm layout switch to "
-                              << targetLayout << " within timeout; "
-                              "subsequent characters may be typed incorrectly\n";
-                }
-                sleep(20);
-                currentLayout = targetLayout;
-            }
-
-            switch (keycode->level) {
-            case 0:
-                sendKey(keycode->code);
-                break;
-            case 1:
-                keyPress(KEY_LEFTSHIFT);
-                sendKey(keycode->code);
-                keyRelease(KEY_LEFTSHIFT);
-                break;
-            case 2:
-                keyPress(KEY_RIGHTALT);
-                sendKey(keycode->code);
-                keyRelease(KEY_RIGHTALT);
-                break;
-            case 3:
-                keyPress(KEY_LEFTSHIFT);
-                keyPress(KEY_RIGHTALT);
-                sendKey(keycode->code);
-                keyRelease(KEY_LEFTSHIFT);
-                keyRelease(KEY_RIGHTALT);
-                break;
-            default:
-                std::cerr << "Unsupported key level: " << (keycode->level + 1) << ", key code: " << keycode->code << "\n";
-                ret = 2;
-                break;
-            }
             if (keyDelay != 0 && (stringIdx != stringFinalIdx || chIdx != chFinalIdx)) {
                 sleep(keyDelay);
             }
