@@ -31,6 +31,7 @@ src_files = files(
 )
 
 install_data(desktop_file, install_dir : get_option('datadir') / 'applications')
+install_man('dist/kwtype.1')
 
 executable(
     project_name,
